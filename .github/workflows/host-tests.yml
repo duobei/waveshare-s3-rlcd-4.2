@@ -1,0 +1,61 @@
+name: Host Unit Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify public headers contain no embedded credential macros
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          files = subprocess.check_output(
+              ["git", "ls-files", "main/boards/waveshare-s3-rlcd-4.2/*.h"],
+              text=True,
+          ).splitlines()
+          pattern = re.compile(
+              r"^\s*#\s*define\s+(WEATHER_API_KEY|WEATHER_API_HOST|MEMOS_BASE_URL|MEMOS_ACCESS_TOKEN)\b",
+              re.MULTILINE,
+          )
+          violations = []
+          for rel in files:
+              text = Path(rel).read_text(encoding="utf-8")
+              for m in pattern.finditer(text):
+                  violations.append(f"{rel}: {m.group(1)}")
+          if violations:
+              raise SystemExit(
+                  "Credential macros must not be defined in tracked public headers:\n"
+                  + "\n".join(violations)
+              )
+          print(f"Checked {len(files)} tracked public headers: clean")
+          PY
+
+      - name: Compile and run all C++17 host tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tests=(tests/host/*.cpp)
+          if [ ${#tests[@]} -eq 0 ]; then
+            echo "No host tests found under tests/host/*.cpp"
+            exit 1
+          fi
+          for f in "${tests[@]}"; do
+            name=$(basename "$f" .cpp)
+            echo "=== Building and running $name ==="
+            g++ -std=c++17 -pthread -Wall -Wextra -Werror \
+              -I main/boards/waveshare-s3-rlcd-4.2/managers \
+              "$f" -o "/tmp/$name"
+            "/tmp/$name"
+          done

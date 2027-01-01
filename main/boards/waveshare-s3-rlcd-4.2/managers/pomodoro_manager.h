@@ -2,9 +2,11 @@
 #define __POMODORO_MANAGER_H__
 
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <freertos/FreeRTOS.h>
+#include <freertos/event_groups.h>
 #include <freertos/task.h>
 
 // 番茄钟管理器（单例）
@@ -51,7 +53,7 @@ public:
     int getTotalSeconds() const { return total_seconds_.load(); }
 
     // 获取设定的分钟数
-    int getMinutes() const { return minutes_; }
+    int getMinutes() const { return minutes_.load(); }
 
     // 获取状态文字描述
     std::string getStateText() const;
@@ -60,7 +62,7 @@ public:
     std::string getRemainingTimeStr() const;
 
 private:
-    PomodoroManager() = default;
+    PomodoroManager();
     ~PomodoroManager();
 
     PomodoroManager(const PomodoroManager&) = delete;
@@ -72,26 +74,34 @@ private:
     // 白噪音播放任务（从 SD 卡读 MP3 循环播放）
     static void WhiteNoiseTask(void* arg);
 
-    // 停止白噪音播放
-    void stopWhiteNoise();
+    // 内部停止逻辑（调用方已持 lifecycle_mutex_）
+    void stopLocked();
+
+    // 停止白噪音播放（不依赖 lifecycle_mutex_，可被 PomodoroTask 与 stopLocked 安全调用）
+    bool stopWhiteNoise();
 
     // 扫描 SD 卡白噪音文件
     std::vector<std::string> scanWhiteNoiseFiles();
 
     static constexpr const char* TAG = "PomodoroManager";
     static constexpr const char* WHITE_NOISE_DIR = "/sdcard/white-noise";
+    static constexpr EventBits_t kPomodoroDoneBit = BIT0;
+    static constexpr EventBits_t kNoiseDoneBit = BIT1;
+
+    std::mutex lifecycle_mutex_;
+    EventGroupHandle_t task_events_ = nullptr;
 
     std::atomic<State> state_{IDLE};
     std::atomic<int> remaining_seconds_{0};
     std::atomic<int> total_seconds_{0};
+    std::atomic<int> minutes_{25};
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> noise_stop_requested_{false};
 
-    int minutes_ = 25;
     bool play_white_noise_ = true;
 
-    TaskHandle_t pomodoro_task_handle_ = nullptr;
-    TaskHandle_t noise_task_handle_ = nullptr;
+    std::atomic<bool> pomodoro_running_{false};
+    std::atomic<bool> noise_running_{false};
 };
 
 #endif

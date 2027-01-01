@@ -12,16 +12,37 @@
 #include <cstring>
 #include <algorithm>
 
+PomodoroManager::PomodoroManager() {
+    task_events_ = xEventGroupCreate();
+    if (task_events_) {
+        xEventGroupSetBits(task_events_, kPomodoroDoneBit | kNoiseDoneBit);
+    }
+}
+
 // ===== 公开接口 =====
 
 bool PomodoroManager::start(int minutes, bool white_noise) {
-    // 如果已经在运行，先停止
-    if (state_.load() != IDLE) {
-        stop();
-        vTaskDelay(pdMS_TO_TICKS(500));  // 等待旧任务清理
+    if (minutes <= 0) {
+        ESP_LOGW(TAG, "无效的倒计时分钟数: %d", minutes);
+        return false;
+    }
+    if (!task_events_) {
+        ESP_LOGE(TAG, "事件组未初始化，无法启动番茄钟");
+        return false;
     }
 
-    minutes_ = minutes;
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+
+    // 如果旧任务仍在运行，先同步等待其彻底退出
+    if (state_.load() != IDLE || pomodoro_running_.load() || noise_running_.load()) {
+        stopLocked();
+        if (pomodoro_running_.load() || noise_running_.load()) {
+            ESP_LOGE(TAG, "旧番茄钟任务未能及时退出，放弃本次启动");
+            return false;
+        }
+    }
+
+    minutes_.store(minutes);
     play_white_noise_ = white_noise;
 
     int total_secs = minutes * 60;
@@ -31,15 +52,35 @@ bool PomodoroManager::start(int minutes, bool white_noise) {
     total_seconds_.store(total_secs);
     state_.store(COUNTING);
 
-    // 启动倒计时主任务
-    xTaskCreatePinnedToCore(PomodoroTask, "pomodoro_task", 4 * 1024, this, 2, &pomodoro_task_handle_, 0);
+    // 在创建任务前先标记 running 与清除 Done 位，避免子任务先退出后再被回写脏句柄
+    pomodoro_running_.store(true);
+    xEventGroupClearBits(task_events_, kPomodoroDoneBit);
+    BaseType_t rc = xTaskCreatePinnedToCore(
+        PomodoroTask, "pomodoro_task", 4 * 1024, this, 2, nullptr, 0);
+    if (rc != pdPASS) {
+        pomodoro_running_.store(false);
+        xEventGroupSetBits(task_events_, kPomodoroDoneBit);
+        state_.store(IDLE);
+        remaining_seconds_.store(0);
+        total_seconds_.store(0);
+        ESP_LOGE(TAG, "创建倒计时任务失败");
+        return false;
+    }
 
     // 启动白噪音播放
     if (white_noise && SdcardManager::getInstance().isMounted()) {
         auto files = scanWhiteNoiseFiles();
         if (!files.empty()) {
+            noise_running_.store(true);
+            xEventGroupClearBits(task_events_, kNoiseDoneBit);
             // 白噪音任务用较低优先级，避免影响 UI 与语音主流程
-            xTaskCreatePinnedToCore(WhiteNoiseTask, "white_noise", 8 * 1024, this, 1, &noise_task_handle_, 0);
+            BaseType_t nrc = xTaskCreatePinnedToCore(
+                WhiteNoiseTask, "white_noise", 8 * 1024, this, 1, nullptr, 0);
+            if (nrc != pdPASS) {
+                noise_running_.store(false);
+                xEventGroupSetBits(task_events_, kNoiseDoneBit);
+                ESP_LOGW(TAG, "创建白噪音任务失败，仅运行倒计时");
+            }
         } else {
             ESP_LOGW(TAG, "SD 卡 %s 目录下没有找到 MP3 文件，跳过白噪音", WHITE_NOISE_DIR);
         }
@@ -50,41 +91,74 @@ bool PomodoroManager::start(int minutes, bool white_noise) {
 }
 
 void PomodoroManager::stop() {
-    if (state_.load() == IDLE) return;
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    stopLocked();
+}
+
+void PomodoroManager::stopLocked() {
+    if (state_.load() == IDLE && !pomodoro_running_.load() && !noise_running_.load()) {
+        return;
+    }
 
     stop_requested_.store(true);
-    stopWhiteNoise();
+    noise_stop_requested_.store(true);
     state_.store(IDLE);
     remaining_seconds_.store(0);
     total_seconds_.store(0);
 
-    // 等待任务退出
-    if (pomodoro_task_handle_) {
-        int wait_count = 0;
-        while (pomodoro_task_handle_ && wait_count < 20) {
-            vTaskDelay(pdMS_TO_TICKS(100));
-            wait_count++;
+    if (task_events_) {
+        EventBits_t bits = xEventGroupWaitBits(
+            task_events_,
+            kPomodoroDoneBit | kNoiseDoneBit,
+            pdFALSE,
+            pdTRUE,
+            pdMS_TO_TICKS(5000));
+        if ((bits & (kPomodoroDoneBit | kNoiseDoneBit)) !=
+            (kPomodoroDoneBit | kNoiseDoneBit)) {
+            ESP_LOGW(TAG, "等待番茄钟/白噪音任务退出超时 (bits=0x%lx)",
+                     static_cast<unsigned long>(bits));
         }
     }
+
+    // 任务退出后再次清零，避免最后一次 tick 在退出前写回非零剩余时间
+    remaining_seconds_.store(0);
+    total_seconds_.store(0);
 
     ESP_LOGI(TAG, "番茄钟已停止");
 }
 
 void PomodoroManager::togglePause() {
-    State current = state_.load();
-    if (current == COUNTING) {
-        state_.store(PAUSED);
-        stopWhiteNoise();
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    State expected = COUNTING;
+    if (state_.compare_exchange_strong(expected, PAUSED)) {
+        if (!stopWhiteNoise()) {
+            ESP_LOGW(TAG, "暂停时等待白噪音退出超时");
+        }
         ESP_LOGI(TAG, "番茄钟已暂停");
-    } else if (current == PAUSED) {
-        // 恢复倒计时，重新启动白噪音
-        state_.store(COUNTING);
-        if (play_white_noise_ && SdcardManager::getInstance().isMounted()) {
-            noise_stop_requested_.store(false);
+        return;
+    }
+
+    expected = PAUSED;
+    if (!pomodoro_running_.load() || remaining_seconds_.load() <= 0) {
+        return;
+    }
+    if (state_.compare_exchange_strong(expected, COUNTING)) {
+        // 恢复倒计时，仅在确认旧白噪音任务已彻底退出时重新启动白噪音
+        if (play_white_noise_ && SdcardManager::getInstance().isMounted() &&
+            task_events_ && !noise_running_.load()) {
             auto files = scanWhiteNoiseFiles();
-            if (!files.empty() && noise_task_handle_ == nullptr) {
+            if (!files.empty()) {
+                noise_stop_requested_.store(false);
+                noise_running_.store(true);
+                xEventGroupClearBits(task_events_, kNoiseDoneBit);
                 // 白噪音任务用较低优先级，避免影响 UI 与语音主流程
-                xTaskCreatePinnedToCore(WhiteNoiseTask, "white_noise", 8 * 1024, this, 1, &noise_task_handle_, 0);
+                BaseType_t nrc = xTaskCreatePinnedToCore(
+                    WhiteNoiseTask, "white_noise", 8 * 1024, this, 1, nullptr, 0);
+                if (nrc != pdPASS) {
+                    noise_running_.store(false);
+                    xEventGroupSetBits(task_events_, kNoiseDoneBit);
+                    ESP_LOGW(TAG, "恢复白噪音任务失败");
+                }
             }
         }
         ESP_LOGI(TAG, "番茄钟已恢复");
@@ -111,6 +185,10 @@ std::string PomodoroManager::getRemainingTimeStr() const {
 
 PomodoroManager::~PomodoroManager() {
     stop();
+    if (task_events_) {
+        vEventGroupDelete(task_events_);
+        task_events_ = nullptr;
+    }
 }
 
 // ===== 内部方法 =====
@@ -119,13 +197,14 @@ std::vector<std::string> PomodoroManager::scanWhiteNoiseFiles() {
     return SdcardManager::getInstance().listFiles(WHITE_NOISE_DIR, ".mp3");
 }
 
-void PomodoroManager::stopWhiteNoise() {
+bool PomodoroManager::stopWhiteNoise() {
     noise_stop_requested_.store(true);
-    int wait_count = 0;
-    while (noise_task_handle_ && wait_count < 30) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-        wait_count++;
+    if (!task_events_) {
+        return !noise_running_.load();
     }
+    EventBits_t bits = xEventGroupWaitBits(
+        task_events_, kNoiseDoneBit, pdFALSE, pdTRUE, pdMS_TO_TICKS(5000));
+    return (bits & kNoiseDoneBit) != 0;
 }
 
 // ===== 倒计时主任务（纯倒计时，到 0 就结束） =====
@@ -155,32 +234,37 @@ void PomodoroManager::PomodoroTask(void* arg) {
         if (self->state_.load() == PAUSED) continue;
 
         int remaining = self->remaining_seconds_.load();
-        if (remaining > 0) {
+        if (remaining > 1) {
             self->remaining_seconds_.store(remaining - 1);
+            continue;
         }
 
-        // 倒计时结束
-        if (remaining <= 1) {
-            ESP_LOGI(TAG, "倒计时结束！");
-
-            // 停止白噪音
-            self->stopWhiteNoise();
-
-            // 屏幕显示提醒
-            auto display = Board::GetInstance().GetDisplay();
-            if (display) {
-                display->SetChatMessage("system", "时间到！倒计时结束~");
-            }
-
-            // 回到空闲
-            self->state_.store(IDLE);
-            self->remaining_seconds_.store(0);
-            self->total_seconds_.store(0);
-            break;
+        // 最后一秒先原子抢占 COUNTING -> IDLE，再清零 remaining_seconds_，
+        // 避免与 togglePause() 竞态导致卡在 (PAUSED, 00:00)。
+        State expected = COUNTING;
+        if (!self->state_.compare_exchange_strong(expected, IDLE)) {
+            // 已被外部暂停或停止，保持 remaining_seconds_ 不被清零以便恢复
+            continue;
         }
+        self->remaining_seconds_.store(0);
+        self->total_seconds_.store(0);
+        ESP_LOGI(TAG, "倒计时结束！");
+
+        // 停止白噪音
+        self->stopWhiteNoise();
+
+        // 屏幕显示提醒
+        auto display = Board::GetInstance().GetDisplay();
+        if (display) {
+            display->SetChatMessage("system", "时间到！倒计时结束~");
+        }
+        break;
     }
 
-    self->pomodoro_task_handle_ = nullptr;
+    self->pomodoro_running_.store(false);
+    if (self->task_events_) {
+        xEventGroupSetBits(self->task_events_, kPomodoroDoneBit);
+    }
     ESP_LOGI(TAG, "倒计时任务退出");
     vTaskDelete(nullptr);
 }
@@ -199,7 +283,10 @@ void PomodoroManager::WhiteNoiseTask(void* arg) {
     auto files = self->scanWhiteNoiseFiles();
     if (files.empty()) {
         ESP_LOGW(TAG, "没有找到白噪音文件");
-        self->noise_task_handle_ = nullptr;
+        self->noise_running_.store(false);
+        if (self->task_events_) {
+            xEventGroupSetBits(self->task_events_, kNoiseDoneBit);
+        }
         vTaskDelete(nullptr);
         return;
     }
@@ -456,7 +543,10 @@ cleanup:
         codec->EnableOutput(false);
     }
 
-    self->noise_task_handle_ = nullptr;
+    self->noise_running_.store(false);
+    if (self->task_events_) {
+        xEventGroupSetBits(self->task_events_, kNoiseDoneBit);
+    }
     ESP_LOGI(TAG, "白噪音播放任务退出");
     vTaskDelete(nullptr);
 }

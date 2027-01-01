@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <mutex>
 #include <stdint.h>
 #include <string>
 #include "esp_http_client.h"
@@ -67,11 +69,17 @@ public:
     // 立即唤醒天气任务刷新（不阻塞调用方）
     void requestRefresh();
 
-    // 获取最新天气数据（直接读取缓存）
+    // 获取最新天气数据（线程安全拷贝缓存）
     // 即使网络断开，也能返回上次成功获取的数据
-    WeatherData getLatestData() { return latest_data_; }
-    WeatherBoardData getBoardData() { return board_data_; }
-    uint32_t getDataVersion() const { return data_version_; }
+    WeatherData getLatestData() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return latest_data_;
+    }
+    WeatherBoardData getBoardData() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return board_data_;
+    }
+    uint32_t getDataVersion() const { return data_version_.load(); }
 
     // 设置 API 密钥和主机（从配置中读取）
     void setApiConfig(const char* key, const char* host);
@@ -90,22 +98,29 @@ public:
     // 固定自动刷新使用的城市（持久化到 NVS）；清除后恢复 IP 自动定位
     void setFixedCity(const std::string& city, bool refresh = true);
     void clearFixedCity();
-    std::string getFixedCity() const { return fixed_city_; }
+    std::string getFixedCity() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return fixed_city_;
+    }
 
 private:
     WeatherManager();
+    mutable std::mutex mutex_;
+    std::mutex http_mutex_;
     WeatherData latest_data_;
     WeatherBoardData board_data_;
-    uint32_t data_version_ = 0;
+    std::atomic<uint32_t> data_version_{0};
+    std::atomic<uint32_t> city_epoch_{0};
 
-    // API 配置
+    // API 配置（受 mutex_ 保护；网络请求前先拷贝快照，不在持锁状态下做阻塞 IO）
     std::string api_key_;
     std::string api_host_;
     std::string fixed_city_;
-    uint32_t refresh_interval_ms_ = 30UL * 60UL * 1000UL;
+    std::atomic<uint32_t> refresh_interval_ms_{30UL * 60UL * 1000UL};
 
     static esp_err_t http_event_handler(esp_http_client_event_t *evt);
     static void AutoRefreshTask(void *arg);
-    const char* httpGetJson(const char* stage, const char* url, int timeout_ms);
-    bool parseWeatherJson(const char* json_data);
+    const char* httpGetJson(const char* stage, const char* url, int timeout_ms,
+                            const std::string& api_key, const std::string& api_host);
+    bool parseWeatherJson(const char* json_data, WeatherData& out);
 };
