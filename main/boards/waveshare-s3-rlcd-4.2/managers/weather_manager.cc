@@ -21,7 +21,7 @@ static const char *TAG = "WeatherManager";
 
 static constexpr uint32_t kWeatherRetryIntervalMs = 5UL * 60UL * 1000UL;
 static constexpr uint32_t kWeatherWifiRetryIntervalMs = 60UL * 1000UL;
-static TaskHandle_t s_weather_refresh_task = nullptr;
+static std::atomic<TaskHandle_t> s_weather_refresh_task{nullptr};
 
 // HTTP 响应缓冲区（分配在 SPIRAM 上，避免占用宝贵的内部 RAM）
 static char* response_buffer = NULL;
@@ -62,8 +62,9 @@ WeatherManager& WeatherManager::getInstance() {
 }
 
 void WeatherManager::setApiConfig(const char* key, const char* host) {
-    api_key_ = key;
-    api_host_ = host;
+    std::lock_guard<std::mutex> lock(mutex_);
+    api_key_ = key ? key : "";
+    api_host_ = host ? host : "";
 }
 
 bool WeatherManager::updateFromExternal(const std::string& city,
@@ -78,19 +79,24 @@ bool WeatherManager::updateFromExternal(const std::string& city,
     }
 
     setFixedCity(city, false);
-    latest_data_.city = fixed_city_.empty() ? city : fixed_city_;
-    latest_data_.text = weather_text;
-    latest_data_.temp = temperature;
-    latest_data_.icon = icon;
-    latest_data_.humidity = humidity;
-    latest_data_.update_time = update_time.empty() ? "mcp" : update_time;
-    latest_data_.valid = true;
-    data_version_++;
+    std::string resolved_city;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        resolved_city = fixed_city_.empty() ? city : fixed_city_;
+        latest_data_.city = resolved_city;
+        latest_data_.text = weather_text;
+        latest_data_.temp = temperature;
+        latest_data_.icon = icon;
+        latest_data_.humidity = humidity;
+        latest_data_.update_time = update_time.empty() ? "mcp" : update_time;
+        latest_data_.valid = true;
+        data_version_.fetch_add(1);
+    }
 
     ESP_LOGI(TAG, "天气已由外部写入: %s %s %s°C",
-             latest_data_.city.c_str(),
-             latest_data_.text.c_str(),
-             latest_data_.temp.c_str());
+             resolved_city.c_str(),
+             weather_text.c_str(),
+             temperature.c_str());
     return true;
 }
 
@@ -211,12 +217,18 @@ bool WeatherManager::updateBoardFromJson(const std::string& json_text) {
     }
 
     next.valid = true;
-    board_data_ = std::move(next);
-    data_version_++;
+    const int log_forecast_count = next.forecast_count;
+    const int log_alert_count = next.alert_count;
+    const std::string log_aqi = next.aqi;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        board_data_ = std::move(next);
+        data_version_.fetch_add(1);
+    }
     cJSON_Delete(root);
     ESP_LOGI(TAG, "天气看板数据已更新: 预报%d天, 预警%d条, AQI=%s",
-             board_data_.forecast_count, board_data_.alert_count,
-             board_data_.aqi.empty() ? "--" : board_data_.aqi.c_str());
+             log_forecast_count, log_alert_count,
+             log_aqi.empty() ? "--" : log_aqi.c_str());
     return true;
 }
 
@@ -341,8 +353,9 @@ std::string UrlEncode(const std::string &value) {
 
 }  // namespace
 
-const char* WeatherManager::httpGetJson(const char* stage, const char* url, int timeout_ms) {
-    if (!response_buffer || !decompressed_buffer || !url || api_key_.empty()) {
+const char* WeatherManager::httpGetJson(const char* stage, const char* url, int timeout_ms,
+                                        const std::string& api_key, const std::string& api_host) {
+    if (!response_buffer || !decompressed_buffer || !url || api_key.empty()) {
         return nullptr;
     }
 
@@ -360,8 +373,8 @@ const char* WeatherManager::httpGetJson(const char* stage, const char* url, int 
         ESP_LOGE(TAG, "和风%s请求初始化失败", stage ? stage : "unknown");
         return nullptr;
     }
-    esp_http_client_set_header(client, "Host", api_host_.c_str());
-    esp_http_client_set_header(client, "X-QW-Api-Key", api_key_.c_str());
+    esp_http_client_set_header(client, "Host", api_host.c_str());
+    esp_http_client_set_header(client, "X-QW-Api-Key", api_key.c_str());
     esp_http_client_set_header(client, "User-Agent", "ESP32-Weather-Station");
     esp_http_client_set_header(client, "Accept-Encoding", "gzip");
 
@@ -392,29 +405,31 @@ const char* WeatherManager::httpGetJson(const char* stage, const char* url, int 
 
 void WeatherManager::startAutoRefresh(uint32_t interval_ms) {
     if (interval_ms == 0) interval_ms = 30UL * 60UL * 1000UL;
-    refresh_interval_ms_ = interval_ms;
+    refresh_interval_ms_.store(interval_ms);
 
-    static bool started = false;
-    if (started) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (s_weather_refresh_task.load() != nullptr) return;
     if (api_key_.empty() || api_host_.empty()) {
         ESP_LOGW(TAG, "和风天气 API 未配置，跳过自动刷新任务");
         return;
     }
 
+    TaskHandle_t handle = nullptr;
     BaseType_t rc = xTaskCreate(AutoRefreshTask, "weather_refresh", 8192, this, 1,
-                                &s_weather_refresh_task);
+                                &handle);
     if (rc == pdPASS) {
-        started = true;
+        s_weather_refresh_task.store(handle);
         ESP_LOGI(TAG, "和风天气自动刷新已启动，间隔 %lu 分钟",
-                 static_cast<unsigned long>(refresh_interval_ms_ / 60000UL));
+                 static_cast<unsigned long>(interval_ms / 60000UL));
     } else {
         ESP_LOGE(TAG, "和风天气自动刷新任务创建失败");
     }
 }
 
 void WeatherManager::requestRefresh() {
-    if (s_weather_refresh_task) {
-        xTaskNotifyGive(s_weather_refresh_task);
+    TaskHandle_t handle = s_weather_refresh_task.load();
+    if (handle) {
+        xTaskNotifyGive(handle);
     }
 }
 
@@ -432,7 +447,7 @@ void WeatherManager::AutoRefreshTask(void *arg) {
             ESP_LOGI(TAG, "自动更新天气开始");
             bool ok = self->update();
             if (ok) {
-                delay_ms = self->refresh_interval_ms_;
+                delay_ms = self->refresh_interval_ms_.load();
                 ESP_LOGI(TAG, "自动更新天气完成，%lu 分钟后再次更新",
                          static_cast<unsigned long>(delay_ms / 60000UL));
             } else {
@@ -448,29 +463,44 @@ void WeatherManager::AutoRefreshTask(void *arg) {
 }
 
 bool WeatherManager::update() {
-    if (!response_buffer || !decompressed_buffer || api_key_.empty() || api_host_.empty()) {
+    // 串行化共享 SPIRAM HTTP 缓冲区访问，同时绝不在持 mutex_ 期间阻塞网络 IO
+    std::lock_guard<std::mutex> http_lock(http_mutex_);
+
+    std::string api_key;
+    std::string api_host;
+    std::string fixed_city_snapshot;
+    uint32_t epoch_snapshot = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        api_key = api_key_;
+        api_host = api_host_;
+        fixed_city_snapshot = fixed_city_;
+        epoch_snapshot = city_epoch_.load();
+    }
+
+    if (!response_buffer || !decompressed_buffer || api_key.empty() || api_host.empty()) {
         ESP_LOGW(TAG, "和风天气 API 未配置或缓冲区未分配");
         return false;
     }
 
-    const bool fixed_city = !fixed_city_.empty();
+    const bool fixed_city = !fixed_city_snapshot.empty();
     double lat = 31.23, lon = 120.62;
-    std::string city_name = fixed_city ? fixed_city_ : "苏州";
+    std::string city_name = fixed_city ? fixed_city_snapshot : "苏州";
     bool geo_ok = false;
 
     char geo_url[768];
     if (fixed_city) {
-        const std::string encoded_city = UrlEncode(fixed_city_);
+        const std::string encoded_city = UrlEncode(fixed_city_snapshot);
         snprintf(geo_url, sizeof(geo_url),
                  "https://%s/geo/v2/city/lookup?location=%s&number=1&lang=zh",
-                 api_host_.c_str(), encoded_city.c_str());
-        ESP_LOGI(TAG, "按固定城市定位: %s", fixed_city_.c_str());
+                 api_host.c_str(), encoded_city.c_str());
+        ESP_LOGI(TAG, "按固定城市定位: %s", fixed_city_snapshot.c_str());
     } else {
         snprintf(geo_url, sizeof(geo_url),
                  "https://%s/geo/v2/city/lookup?location=auto_ip&lang=zh",
-                 api_host_.c_str());
+                 api_host.c_str());
     }
-    const char *geo_json = httpGetJson("geo", geo_url, 8000);
+    const char *geo_json = httpGetJson("geo", geo_url, 8000, api_key, api_host);
     if (geo_json) {
         cJSON *root = cJSON_Parse(geo_json);
         if (root) {
@@ -520,43 +550,44 @@ bool WeatherManager::update() {
     }
     if (fixed_city && !geo_ok) {
         ESP_LOGE(TAG, "固定城市 %s 无法定位，本次不更新天气，避免回退到 IP 城市",
-                 fixed_city_.c_str());
+                 fixed_city_snapshot.c_str());
         return false;
     }
 
     bool now_ok = false;
+    WeatherData parsed_now;
     char now_url[512];
     snprintf(now_url, sizeof(now_url),
              "https://%s/v7/weather/now?location=%.2f,%.2f&lang=zh&unit=m",
-             api_host_.c_str(), lon, lat);
-    const char *now_json = httpGetJson("now", now_url, 15000);
-    if (now_json && parseWeatherJson(now_json)) {
-        latest_data_.city = city_name;
-        latest_data_.update_time = "qweather";
+             api_host.c_str(), lon, lat);
+    const char *now_json = httpGetJson("now", now_url, 15000, api_key, api_host);
+    if (now_json && parseWeatherJson(now_json, parsed_now)) {
+        parsed_now.city = city_name;
+        parsed_now.update_time = "qweather";
         now_ok = true;
-        data_version_++;
-    }
-
-    std::unique_ptr<WeatherBoardData> next_holder(new WeatherBoardData(board_data_));
-    WeatherBoardData &next = *next_holder;
-    bool board_changed = false;
-
-    if (now_ok) {
-        if (next.icon != latest_data_.icon) {
-            next.icon = latest_data_.icon;
-            board_changed = true;
-        }
-        if (next.humidity != latest_data_.humidity) {
-            next.humidity = latest_data_.humidity;
-            board_changed = true;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (city_epoch_.load() != epoch_snapshot) {
+                ESP_LOGI(TAG, "城市配置在刷新期间已变更，放弃本次旧城市天气提交");
+                return false;
+            }
+            latest_data_ = parsed_now;
+            data_version_.fetch_add(1);
         }
     }
+
+    // 仅收集本次网络请求实际拉取到的子字段，提交时增量合并到实时 board_data_，
+    // 避免覆盖并发期间 MCP updateBoardFromJson() 写入的新数据。
+    bool has_daily = false;
+    std::unique_ptr<WeatherForecastDay[]> parsed_daily(
+        new WeatherForecastDay[kWeatherForecastDays]);
+    int parsed_daily_count = 0;
 
     char daily_url[512];
     snprintf(daily_url, sizeof(daily_url),
              "https://%s/v7/weather/7d?location=%.2f,%.2f&lang=zh&unit=m",
-             api_host_.c_str(), lon, lat);
-    const char *daily_json = httpGetJson("daily", daily_url, 15000);
+             api_host.c_str(), lon, lat);
+    const char *daily_json = httpGetJson("daily", daily_url, 15000, api_key, api_host);
     if (daily_json) {
         cJSON *root = cJSON_Parse(daily_json);
         if (root) {
@@ -567,13 +598,10 @@ bool WeatherManager::update() {
                 if (cJSON_IsArray(daily)) {
                     int count = cJSON_GetArraySize(daily);
                     if (count > kWeatherForecastDays) count = kWeatherForecastDays;
-                    std::unique_ptr<WeatherForecastDay[]> parsed(
-                        new WeatherForecastDay[kWeatherForecastDays]);
-                    int parsed_count = 0;
                     for (int i = 0; i < count; ++i) {
                         cJSON *item = cJSON_GetArrayItem(daily, i);
                         if (!cJSON_IsObject(item)) continue;
-                        WeatherForecastDay &day = parsed[parsed_count];
+                        WeatherForecastDay &day = parsed_daily[parsed_daily_count];
                         day.date = WeatherJsonString(item, "fxDate");
                         day.text = WeatherJsonString(item, "textDay");
                         day.icon = WeatherJsonString(item, "iconDay");
@@ -587,24 +615,11 @@ bool WeatherManager::update() {
                         day.valid = !day.date.empty() &&
                                     (!day.text.empty() || !day.temp_max.empty() ||
                                      !day.temp_min.empty());
-                        if (day.valid) ++parsed_count;
+                        if (day.valid) ++parsed_daily_count;
                     }
-                    if (parsed_count > 0) {
-                        for (int i = 0; i < parsed_count; ++i) {
-                            next.forecast[i] = std::move(parsed[i]);
-                        }
-                        next.forecast_count = parsed_count;
-                        const WeatherForecastDay &today = next.forecast[0];
-                        next.temp_min = today.temp_min;
-                        next.temp_max = today.temp_max;
-                        next.wind_dir = today.wind_dir;
-                        next.wind_scale = today.wind_scale;
-                        next.sunrise = today.sunrise;
-                        next.sunset = today.sunset;
-                        next.advice.clear();
-                        next.valid = true;
-                        board_changed = true;
-                        ESP_LOGI(TAG, "和风 7 日预报解析成功: %d 天", parsed_count);
+                    if (parsed_daily_count > 0) {
+                        has_daily = true;
+                        ESP_LOGI(TAG, "和风 7 日预报解析成功: %d 天", parsed_daily_count);
                     }
                 }
             } else {
@@ -618,11 +633,14 @@ bool WeatherManager::update() {
         }
     }
 
+    bool has_air = false;
+    std::string fetched_aqi;
+    std::string fetched_aqi_category;
     char air_url[320];
     snprintf(air_url, sizeof(air_url),
              "https://%s/airquality/v1/current/%.2f/%.2f?lang=zh",
-             api_host_.c_str(), lat, lon);
-    const char *air_json = httpGetJson("air", air_url, 15000);
+             api_host.c_str(), lat, lon);
+    const char *air_json = httpGetJson("air", air_url, 15000, api_key, api_host);
     if (air_json) {
         cJSON *root = cJSON_Parse(air_json);
         if (root) {
@@ -633,10 +651,10 @@ bool WeatherManager::update() {
                 std::string aqi = WeatherJsonFirst(index, "aqiDisplay", "aqi");
                 std::string category = WeatherJsonString(index, "category");
                 if (!aqi.empty() && !category.empty()) {
-                    next.aqi = aqi;
-                    next.aqi_category = category;
-                    board_changed = true;
-                    ESP_LOGI(TAG, "和风 AQI: %s %s", aqi.c_str(), category.c_str());
+                    fetched_aqi = std::move(aqi);
+                    fetched_aqi_category = std::move(category);
+                    has_air = true;
+                    ESP_LOGI(TAG, "和风 AQI: %s %s", fetched_aqi.c_str(), fetched_aqi_category.c_str());
                 }
             } else {
                 ESP_LOGW(TAG, "和风空气质量响应缺少 indexes");
@@ -647,31 +665,28 @@ bool WeatherManager::update() {
         }
     }
 
+    bool has_alerts = false;
+    std::string fetched_alerts[3];
+    int fetched_alert_count = 0;
     char alert_url[320];
     snprintf(alert_url, sizeof(alert_url),
              "https://%s/weatheralert/v1/current/%.2f/%.2f?lang=zh&localTime=true",
-             api_host_.c_str(), lat, lon);
-    const char *alert_json = httpGetJson("alert", alert_url, 15000);
+             api_host.c_str(), lat, lon);
+    const char *alert_json = httpGetJson("alert", alert_url, 15000, api_key, api_host);
     if (alert_json) {
         cJSON *root = cJSON_Parse(alert_json);
         if (root) {
             cJSON *alerts = cJSON_GetObjectItem(root, "alerts");
             if (cJSON_IsArray(alerts)) {
-                std::string titles[3];
-                int title_count = 0;
                 const int count = cJSON_GetArraySize(alerts);
-                for (int i = 0; i < count && title_count < 3; ++i) {
+                for (int i = 0; i < count && fetched_alert_count < 3; ++i) {
                     cJSON *item = cJSON_GetArrayItem(alerts, i);
                     if (!cJSON_IsObject(item)) continue;
                     std::string title = WeatherAlertTitle(item);
-                    if (!title.empty()) titles[title_count++] = std::move(title);
+                    if (!title.empty()) fetched_alerts[fetched_alert_count++] = std::move(title);
                 }
-                for (int i = 0; i < 3; ++i) {
-                    next.alerts[i] = (i < title_count) ? titles[i] : "";
-                }
-                next.alert_count = title_count;
-                board_changed = true;
-                ESP_LOGI(TAG, "和风预警解析成功: %d 条", title_count);
+                has_alerts = true;
+                ESP_LOGI(TAG, "和风预警解析成功: %d 条", fetched_alert_count);
             } else {
                 ESP_LOGW(TAG, "和风预警响应缺少 alerts");
             }
@@ -681,22 +696,65 @@ bool WeatherManager::update() {
         }
     }
 
-    if (board_changed) {
-        next.valid = true;
-        board_data_ = std::move(next);
-    }
-    if (board_changed) {
-        data_version_++;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (city_epoch_.load() != epoch_snapshot) {
+            ESP_LOGI(TAG, "城市配置在看板刷新期间已变更，放弃本次旧城市看板提交");
+            return false;
+        }
+        bool board_changed = false;
+        if (now_ok) {
+            if (board_data_.icon != parsed_now.icon) {
+                board_data_.icon = parsed_now.icon;
+                board_changed = true;
+            }
+            if (board_data_.humidity != parsed_now.humidity) {
+                board_data_.humidity = parsed_now.humidity;
+                board_changed = true;
+            }
+        }
+        if (has_daily) {
+            for (int i = 0; i < parsed_daily_count; ++i) {
+                board_data_.forecast[i] = std::move(parsed_daily[i]);
+            }
+            board_data_.forecast_count = parsed_daily_count;
+            const WeatherForecastDay &today = board_data_.forecast[0];
+            board_data_.temp_min = today.temp_min;
+            board_data_.temp_max = today.temp_max;
+            board_data_.wind_dir = today.wind_dir;
+            board_data_.wind_scale = today.wind_scale;
+            board_data_.sunrise = today.sunrise;
+            board_data_.sunset = today.sunset;
+            board_data_.advice.clear();
+            board_data_.valid = true;
+            board_changed = true;
+        }
+        if (has_air) {
+            board_data_.aqi = std::move(fetched_aqi);
+            board_data_.aqi_category = std::move(fetched_aqi_category);
+            board_changed = true;
+        }
+        if (has_alerts) {
+            for (int i = 0; i < 3; ++i) {
+                board_data_.alerts[i] = (i < fetched_alert_count) ? fetched_alerts[i] : "";
+            }
+            board_data_.alert_count = fetched_alert_count;
+            board_changed = true;
+        }
+        if (board_changed) {
+            board_data_.valid = true;
+            data_version_.fetch_add(1);
+        }
     }
     if (now_ok) {
         ESP_LOGI(TAG, "和风天气自动更新完成: %s %s %s°C",
-                 latest_data_.city.c_str(), latest_data_.text.c_str(),
-                 latest_data_.temp.c_str());
+                 parsed_now.city.c_str(), parsed_now.text.c_str(),
+                 parsed_now.temp.c_str());
     }
     return now_ok;
 }
 
-bool WeatherManager::parseWeatherJson(const char* json_data) {
+bool WeatherManager::parseWeatherJson(const char* json_data, WeatherData& out) {
     if (!json_data) return false;
     cJSON *root = cJSON_Parse(json_data);
     if (!root) {
@@ -714,15 +772,15 @@ bool WeatherManager::parseWeatherJson(const char* json_data) {
             std::string icon = WeatherJsonString(now, "icon");
             std::string humidity = WeatherJsonString(now, "humidity");
             if (!temp.empty() && !text.empty()) {
-                latest_data_.temp = std::move(temp);
-                latest_data_.text = std::move(text);
-                latest_data_.icon = std::move(icon);
-                latest_data_.humidity = std::move(humidity);
-                latest_data_.valid = true;
+                out.temp = std::move(temp);
+                out.text = std::move(text);
+                out.icon = std::move(icon);
+                out.humidity = std::move(humidity);
+                out.valid = true;
                 ok = true;
                 ESP_LOGI(TAG, "和风实时天气: %s %s°C 湿度%s%%",
-                         latest_data_.text.c_str(), latest_data_.temp.c_str(),
-                         latest_data_.humidity.c_str());
+                         out.text.c_str(), out.temp.c_str(),
+                         out.humidity.c_str());
             }
         }
     } else {
@@ -744,20 +802,31 @@ void WeatherManager::setFixedCity(const std::string& city, bool refresh) {
         ESP_LOGW(TAG, "固定城市名称为空，忽略本次设置");
         return;
     }
-    if (fixed == fixed_city_) {
-        if (refresh) requestRefresh();
-        return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (fixed == fixed_city_) {
+            if (refresh) requestRefresh();
+            return;
+        }
+        fixed_city_ = fixed;
+        city_epoch_.fetch_add(1);
     }
-    fixed_city_ = fixed;
     Settings settings("weather", true);
-    settings.SetString("city", fixed_city_);
-    ESP_LOGI(TAG, "固定天气城市已保存: %s", fixed_city_.c_str());
+    settings.SetString("city", fixed);
+    ESP_LOGI(TAG, "固定天气城市已保存: %s", fixed.c_str());
     if (refresh) requestRefresh();
 }
 
 void WeatherManager::clearFixedCity() {
-    const bool had_city = !fixed_city_.empty();
-    fixed_city_.clear();
+    bool had_city = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        had_city = !fixed_city_.empty();
+        fixed_city_.clear();
+        if (had_city) {
+            city_epoch_.fetch_add(1);
+        }
+    }
     Settings settings("weather", true);
     settings.EraseKey("city");
     if (had_city) {

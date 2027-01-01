@@ -66,9 +66,14 @@ RlcdDriver::RlcdDriver(spi_display_config_t spiconfig, int width, int height,
     DispBuffer = (uint8_t *)heap_caps_malloc(DisplayLen, MALLOC_CAP_SPIRAM);
     assert(DispBuffer);
 
-    // 分配像素映射 LUT（加速 RGB565 → 1-bit 转换）
-    PixelIndexLUT = (uint16_t (*)[300])heap_caps_malloc(transfer * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
-    PixelBitLUT   = (uint8_t (*)[300])heap_caps_malloc(transfer * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
+    // 分配像素映射 LUT（加速 RGB565 → 1-bit 转换；列宽固定为 300）
+    if (width_ <= 0 || width_ > 400 || height_ <= 0 || height_ > 300) {
+        ESP_LOGE(TAG, "不支持的 RLCD 分辨率: %dx%d (上限 400x300)", width_, height_);
+        abort();
+    }
+    const size_t lut_elems = static_cast<size_t>(width_) * 300;
+    PixelIndexLUT = (uint16_t (*)[300])heap_caps_malloc(lut_elems * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    PixelBitLUT   = (uint8_t (*)[300])heap_caps_malloc(lut_elems * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
     assert(PixelIndexLUT);
     assert(PixelBitLUT);
     if (width_ == 400) {
@@ -207,6 +212,7 @@ void RlcdDriver::RLCD_Init() {
 }
 
 void RlcdDriver::RLCD_SetPixel(uint16_t x, uint16_t y, uint8_t color) {
+    if (x >= width_ || y >= height_ || x >= 400 || y >= 300) return;
     uint32_t idx = PixelIndexLUT[x][y];
     uint8_t  mask = PixelBitLUT[x][y];
     uint8_t *p = &DispBuffer[idx];
